@@ -4,11 +4,16 @@ reading the Modbus bus directly (no /run/diris files, no shell spool).
 Issue 2: a failed read returns 500 like the original -- it never crashes.
 """
 
+import os
+import sys
+
 from flask import Flask
 from flask_restful import Resource, Api
 
-from .reader import DirisReader
-from .registers import ENDPOINTS
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from diris.reader import DirisReader
+from diris.registers import ENDPOINTS
 
 app = Flask(__name__)
 api = Api(app)
