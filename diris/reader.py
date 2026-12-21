@@ -13,6 +13,8 @@ Reliability (Issue 2):
   * read_all() never raises: bad values are simply omitted from the dict
 """
 
+import os
+import glob
 import time
 import random
 import threading
@@ -28,15 +30,38 @@ from .registers import REGISTERS, ENDPOINTS
 # to correct it on real hardware.
 TWOS_COMPLEMENT_BIAS = 65535
 
+# Serial config lives here (the one place) and is inherited by cli.py,
+# server.py and any library use through DirisReader().
+
+def resolve_port(explicit=None):
+    """Resolve the Modbus serial device in one place.
+
+    Priority: explicit argument/--port > DIRIS_PORT env >
+              first /dev/serial/by-id/* (stable name) >
+              /dev/ttyUSB1 > /dev/ttyUSB0.
+    """
+    if explicit:
+        return explicit
+    env = os.environ.get("DIRIS_PORT")
+    if env:
+        return env
+    by_id = sorted(glob.glob("/dev/serial/by-id/*"))
+    if by_id:
+        return by_id[0]
+    for candidate in ("/dev/ttyUSB1", "/dev/ttyUSB0"):
+        if os.path.exists(candidate):
+            return candidate
+    return "/dev/ttyUSB1"
+
+
 # Defaults taken verbatim from modbus_read.c:
 #   modbus_new_rtu("/dev/ttyUSB1", 9600, 'O', 8, 1); modbus_set_slave(...,5)
 DEFAULTS = dict(
-    port="/dev/ttyUSB1",   # NOTE: README says ttyUSB0, the binary used ttyUSB1
-    baudrate=9600,
-    parity="O",            # Odd
+    baudrate=int(os.environ.get("DIRIS_BAUD", 9600)),
+    parity=os.environ.get("DIRIS_PARITY", "O"),            # Odd
     bytesize=8,
     stopbits=1,
-    slave=5,
+    slave=int(os.environ.get("DIRIS_SLAVE", 5)),
     timeout=0.5,           # 500 ms response timeout (as in modbus_read.c)
 )
 
@@ -44,6 +69,7 @@ DEFAULTS = dict(
 class DirisReader:
     def __init__(self, **kwargs):
         self.cfg = dict(DEFAULTS, **kwargs)
+        self.cfg["port"] = resolve_port(self.cfg.get("port"))
         self._lock = threading.Lock()
         self._client = None
         self._connected = False

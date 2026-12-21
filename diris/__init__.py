@@ -2,11 +2,11 @@
 
 Usage:
     from diris import DirisReader, REGISTERS, ENDPOINTS
-    with DirisReader(port="/dev/ttyUSB1") as r:
+    with DirisReader() as r:        # device auto-detected, see reader.resolve_port
         print(r.read_endpoint("total/real"))
 """
 
-from .reader import DirisReader
+from .reader import DirisReader, resolve_port
 from .registers import REGISTERS, ENDPOINTS, Reg
 
-__all__ = ["DirisReader", "REGISTERS", "ENDPOINTS", "Reg"]
+__all__ = ["DirisReader", "REGISTERS", "ENDPOINTS", "Reg", "resolve_port"]

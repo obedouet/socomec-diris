@@ -2,8 +2,18 @@
 Drop-in replacement for api/main.py: same endpoints as README.md, but
 reading the Modbus bus directly (no /run/diris files, no shell spool).
 Issue 2: a failed read returns 500 like the original -- it never crashes.
+
+Serial device selection is NOT configured here: DirisReader() owns it
+(DIRIS_PORT env or auto-detection of /dev/serial/by-id/*, ttyUSB1, ttyUSB0).
+Use --device only to override it for this process.
+
+Usage:
+  python3 -m diris.server
+  python3 -m diris.server --device /dev/ttyUSB0
+  DIRIS_PORT=/dev/serial/by-id/usb-FTDI_...-if00-port0 python3 -m diris.server
 """
 
+import argparse
 import os
 import sys
 
@@ -15,12 +25,10 @@ if __package__ in (None, ""):
 from diris.reader import DirisReader
 from diris.registers import ENDPOINTS
 
-app = Flask(__name__)
-api = Api(app)
-reader = DirisReader()
+DEFAULT_LISTEN_PORT = 5002
 
 
-def make_resource(path):
+def make_resource(reader, path):
     class _Value(Resource):
         def get(self):
             try:
@@ -33,10 +41,30 @@ def make_resource(path):
     return _Value
 
 
-for _path in ENDPOINTS:
-    _name = "value_" + _path.replace("/", "_")
-    api.add_resource(make_resource(_path), "/" + _path, endpoint=_name)
+def create_app(reader):
+    app = Flask(__name__)
+    api = Api(app)
+    for path in ENDPOINTS:
+        endpoint = "value_" + path.replace("/", "_")
+        api.add_resource(make_resource(reader, path), "/" + path, endpoint=endpoint)
+    return app
+
+
+app = create_app(DirisReader())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="diris.server")
+    parser.add_argument("--device", "--port", dest="device", default=None,
+                        help="serial device override (default: DirisReader logic)")
+    parser.add_argument("--listen", type=int, default=DEFAULT_LISTEN_PORT,
+                        help=f"HTTP listen port (default: {DEFAULT_LISTEN_PORT})")
+    args = parser.parse_args(argv)
+
+    reader = DirisReader(port=args.device)
+    print(f"diris: serial device = {reader.cfg['port']}", flush=True)
+    create_app(reader).run(host="0.0.0.0", port=args.listen)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5002)
+    main()
