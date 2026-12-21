@@ -20,11 +20,11 @@ api = Api(app)
 reader = DirisReader()
 
 
-def make_resource(endpoint):
+def make_resource(path):
     class _Value(Resource):
         def get(self):
             try:
-                v = reader.read_endpoint(endpoint)
+                v = reader.read_endpoint(path)
             except Exception as e:            # bus fault -> graceful 500
                 return {"error": str(e)}, 500
             if v is None:                      # empty / discarded value
@@ -33,8 +33,9 @@ def make_resource(endpoint):
     return _Value
 
 
-for _path, _key in ENDPOINTS.items():
-    api.add_resource(make_resource(_path), "/" + _path)
+for _path in ENDPOINTS:
+    _name = "value_" + _path.replace("/", "_")
+    api.add_resource(make_resource(_path), "/" + _path, endpoint=_name)
 
 
 if __name__ == "__main__":
