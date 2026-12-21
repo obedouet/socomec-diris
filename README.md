@@ -5,65 +5,95 @@ Here is a set of tools to read data from a Socomec's Diris circuit metering with
 ## Requisites
  - Socomec Diris (tested on A21) with Modbus option
  - Modbus USB device
- - libmodbus
- - API: Python3, Flask
+ - Python 3 and the dependencies in `requirements.txt` (new package)
+ - libmodbus and gcc (only for the legacy C tools)
 
-## How it work
+## Python package (`diris/`, recommended)
 
-The script modbus_spool.sh is reading every 20 second data from Diris.
-It takes data from /run/diris dir : file name indicate which value to ask from Diris
-and store the result into the file.
+The `diris` package talks to the Modbus bus directly: no `/run/diris` spool,
+no `modbus_read` binary, no `libmodbus`. It replaces the spool scripts and the
+old Flask API with the same endpoints.
 
-The script diris_spool.sh is an alternative: it read all entries from /run/diris and ask them at once to modbus_read. It's more efficient because it ask at once all register on Diris.
+### Install
+```
+python3 -m pip install -r requirements.txt
+```
 
-For both, register is a file in /run/diris and value is stored in. So if you create an empty file /run/diris/50524, it will ask Diris register 50524 and store the value in file. So you have a asynchronous way of querying Diris from a Cacti script. This is the purpose of modbus_read.sh: ask a register, it will create the file and manage conversion if needed (some value are signed).
+### Serial device selection
 
-Option added 12/2019: a Python-Flask based API, to simplify query by using curl instead of ssh.
+The device is resolved once in `diris/reader.py` and inherited by both the CLI
+and the server. Priority:
+1. `--device` (server) or `--port` (CLI)
+2. `DIRIS_PORT` environment variable
+3. first `/dev/serial/by-id/*` entry (stable name across replugs)
+4. `/dev/ttyUSB1`
+5. `/dev/ttyUSB0`
 
-## Build
+Serial defaults (overridable with `DIRIS_BAUD`, `DIRIS_PARITY`, `DIRIS_SLAVE`):
+9600 baud, odd parity (`O`), 8 data bits, 1 stop bit, slave 5. The user running
+the service must have read/write access to the device (usually the `dialout`
+group on Linux).
+
+### API server
+```
+python3 -m diris.server                                  # auto-detect device
+python3 -m diris.server --device /dev/ttyUSB0            # override device
+DIRIS_PORT=/dev/ttyUSB0 python3 -m diris.server          # override via env
+python3 -m diris.server --listen 5002                    # HTTP listen port
+```
+
+The HTTP API listens on `0.0.0.0:5002` by default and exposes the same
+endpoints listed in "API CALLS" below. A failed Modbus read returns HTTP 500
+with a JSON body such as `{"error": "no value", "device": "/dev/ttyUSB0"}` and
+is logged to stderr.
+
+Diagnostics:
+```
+curl -s http://localhost:5002/health
+```
+`/health` returns the selected device, whether it exists and is readable, the
+serial settings, and the connection state.
+
+Logging level can be changed with `DIRIS_LOG_LEVEL` (default `INFO`), e.g.
+```
+DIRIS_LOG_LEVEL=DEBUG python3 -m diris.server
+```
+
+### CLI (same reader, no HTTP)
+```
+python3 -m diris.cli list
+python3 -m diris.cli read phase1/voltage
+python3 -m diris.cli json
+python3 -m diris.cli poll --interval 20
+python3 -m diris.cli --port /dev/ttyUSB0 read phase1/voltage
+```
+
+## Legacy C tool
+
+It's an helper to diagnose issues when trying to setup the python API.
+
+### Build
 
 With gcc:
 ```
-gcc -O modbus_read -o modbus_read.c -lmodbus
+gcc -O2 -o modbus_read modbus_read.c -lmodbus
 ```
 
-## Install
-
-At start (rc.local) you need to:
-```
-mkdir /run/diris
-mkdir /run/diris_max
-chown pi /run/diris
-chown pi /run/diris_max
-```
-
-The spool is to avoid having multiple access at same time to /dev/ttyUSB0.
-diris_max record the top value on 5 minute-period.
-
-Update: max values are suspended, will be re-enabled next
-
-## Run
+#### Run (legacy spool)
 
 From current directory:
 ```
-screen sh modbus_spool.sh
+Usage: ./modbus_read [-d device] [-t timeout_ms] [register]
 ```
-
-For API:
-```
-cd api
-screen python3 main.py
-``` 
-
-This script was tested on a Raspberry Pi B.
 
 ## API CALLS
 
-Default listen on port 5002 on all interfaces
+`python3 -m diris.server` listen on port 5002 on all interfaces by default.
 
 ```
 /total/real : total real power in Watts
 /total/apparent : total apparent power in VA
+/total/kwh : total energy in kWh
 /phase1/frequency : in cents of Hz
 /phase1/voltage : in volts
 /phase1/amps : in mA
@@ -84,9 +114,14 @@ Default listen on port 5002 on all interfaces
 /phase3/real : real power in Watts
 /phase3/pf : Power Factor
 /neutral/amps : in mA
+/health : device/settings/connection diagnostics (new package only)
 ```
 
 Real Power is signed, as it can be negative.
 Power Factor need to be converted, if value is over 32768, you have to do "65535 - value" to find the real value.
+
+Modbus read failures return HTTP 500. With the new package the body includes
+the reason and the device used, and the failure is also written to the server
+log.
 
 
