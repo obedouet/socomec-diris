@@ -148,7 +148,15 @@ int main(int argc, char *argv[])
 
 	/* Set Timeout */
 	if (debug) fprintf(stderr, "DEBUG: set timeout\n");
-	modbus_set_response_timeout(diris, response_timeout_ms / 1000, (response_timeout_ms % 1000) * 1000);
+	if (modbus_set_response_timeout(diris, response_timeout_ms / 1000,
+		(response_timeout_ms % 1000) * 1000) == -1 ||
+		modbus_set_byte_timeout(diris, 0, 0) == -1)
+	{
+		fprintf(stderr, "ERROR: Unable to set timeout: %s\n", modbus_strerror(errno));
+		modbus_free(diris);
+		unlink("/var/run/modbus.lck");
+		exit(1);
+	}
 
 	/* Informational purpose */
 	if (debug)
