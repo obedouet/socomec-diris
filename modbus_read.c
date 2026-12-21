@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdint.h>
 
 #ifndef MODBUS_RTU_RTS_NONE
 #define MODBUS_RTU_RTS_NONE   0
@@ -22,6 +23,11 @@
 #ifndef MODBUS_RTU_RTS_DOWN
 #define MODBUS_RTU_RTS_DOWN   2
 #endif
+
+static void usage(const char *program)
+{
+	fprintf(stderr, "Usage: %s [-d device] [-t timeout_ms] [register]\n", program);
+}
 
 int main(int argc, char *argv[])
 {
@@ -39,12 +45,53 @@ int main(int argc, char *argv[])
 
 	uint32_t old_response_timeout_sec;
 	uint32_t old_response_timeout_usec;
+	const char *serial_port = "/dev/ttyUSB1";
+	uint32_t response_timeout_ms = 500;
+	char *register_arg = NULL;
+	int opt;
 
-	/*if (argc==1)
+	while ((opt = getopt(argc, argv, "d:t:h")) != -1)
 	{
-		fprintf(stderr,"Usage: %s <reg>\n", argv[0]);
-		exit(1);
-	}*/
+		switch (opt)
+		{
+			case 'd':
+				serial_port = optarg;
+				break;
+			case 't':
+			{
+				char *end;
+				unsigned long value;
+
+				errno = 0;
+				value = strtoul(optarg, &end, 10);
+				if (errno != 0 || end == optarg || *end != '\0' ||
+					value == 0 || value > UINT32_MAX || optarg[0] == '-')
+				{
+					fprintf(stderr, "ERROR: Invalid timeout: %s\n", optarg);
+					usage(argv[0]);
+					return 1;
+				}
+				response_timeout_ms = (uint32_t)value;
+				break;
+			}
+			case 'h':
+				usage(argv[0]);
+				return 0;
+			default:
+				usage(argv[0]);
+				return 1;
+		}
+	}
+
+	if (optind < argc)
+	{
+		if (argc - optind != 1)
+		{
+			usage(argv[0]);
+			return 1;
+		}
+		register_arg = argv[optind];
+	}
 
 	if (getenv("DEBUG")!=NULL)
 	{
@@ -89,7 +136,7 @@ int main(int argc, char *argv[])
 
 	/* Open Serial Device */
 	if (debug) fprintf(stderr, "DEBUG: open serial dev\n");
-	diris=modbus_new_rtu("/dev/ttyUSB1", 9600, 'O', 8, 1);
+	diris=modbus_new_rtu(serial_port, 9600, 'O', 8, 1);
 	if (diris == NULL) {
 	    fprintf(stderr, "ERROR: Unable to create the libmodbus context\n");
 	    unlink("/var/run/modbus.lck");
@@ -101,7 +148,7 @@ int main(int argc, char *argv[])
 
 	/* Set Timeout */
 	if (debug) fprintf(stderr, "DEBUG: set timeout\n");
-	modbus_set_response_timeout(diris, 0, 500000);
+	modbus_set_response_timeout(diris, response_timeout_ms / 1000, (response_timeout_ms % 1000) * 1000);
 
 	/* Informational purpose */
 	if (debug)
@@ -146,12 +193,12 @@ int main(int argc, char *argv[])
 	}
 	if (debug) {fprintf(stderr, "DEBUG: Connection OK\n");}
 
-	if (argc==2)
+	if (register_arg != NULL)
 	{
 		/* Do the read */
-		if (debug) { fprintf(stderr,"DEBUG: Reading %s\n", argv[1]); }
+		if (debug) { fprintf(stderr,"DEBUG: Reading %s\n", register_arg); }
 		/* int modbus_read_registers(modbus_t *ctx, int addr, int nb, uint16_t *dest); */
-		code = modbus_read_registers(diris, atoi(argv[1]), 2, tab_reg);
+		code = modbus_read_registers(diris, atoi(register_arg), 2, tab_reg);
 		if (code < 0) {
 			fprintf(stderr, "ERROR: %s\n", modbus_strerror(errno));
 			modbus_close(diris);
