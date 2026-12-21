@@ -13,6 +13,7 @@ Reliability (Issue 2):
   * read_all() never raises: bad values are simply omitted from the dict
 """
 
+import inspect
 import os
 import glob
 import logging
@@ -112,37 +113,51 @@ class DirisReader:
         return self._ensure_connected()
 
     # ---- low level read --------------------------------------------------
+    def _unit_kwargs(self):
+        """Pick the slave/unit keyword the installed pymodbus accepts.
+
+        Recent pymodbus (>=3.8) uses device_id and makes count keyword-only,
+        older 3.x uses slave, pymodbus 2.x uses unit.
+        """
+        try:
+            params = inspect.signature(self._client.read_holding_registers).parameters
+        except (TypeError, ValueError):
+            params = {}
+        for name in ("device_id", "slave", "unit"):
+            if name in params:
+                return {name: self.cfg["slave"]}
+        log.warning("read_holding_registers has no known unit kwarg: %s",
+                    list(params))
+        return {}
+
     def _read_words(self, addr, count):
         """Read `count` holding registers at `addr`. Returns list[int] or None."""
-        # pymodbus v3.6+ renamed the unit argument `slave` -> `device_id`.
-        # Try both spellings so one file works across versions.
-        for kwname in ("device_id", "slave"):
-            try:
-                result = self._client.read_holding_registers(
-                    addr, count, **{kwname: self.cfg["slave"]}
-                )
-            except TypeError as e:
-                log.debug("read_holding_registers rejected kwarg %s: %s", kwname, e)
-                continue  # wrong kwarg name for this pymodbus version
-            except (ModbusException, OSError) as e:
-                log.warning("read addr=%d failed on %s: %s (reopening)",
-                            addr, self.cfg["port"], e)
-                self._reopen()
-                return None
+        kwargs = self._unit_kwargs()
+        try:
+            result = self._client.read_holding_registers(
+                address=addr, count=count, **kwargs
+            )
+        except TypeError as e:
+            log.error("read addr=%d: TypeError calling read_holding_registers "
+                      "(kwargs=%r): %s", addr, kwargs, e)
+            return None
+        except (ModbusException, OSError) as e:
+            log.warning("read addr=%d failed on %s: %s (reopening)",
+                        addr, self.cfg["port"], e)
+            self._reopen()
+            return None
 
-            if result is None:
-                log.warning("read addr=%d returned None", addr)
-                return None
-            if result.isError():
-                log.warning("read addr=%d error: %s", addr, result)
-                return None
-            regs = getattr(result, "registers", None)
-            if not regs:            # empty -> treat as no valid data
-                log.warning("read addr=%d returned empty registers", addr)
-                return None
-            return list(regs)
-        log.error("read addr=%d: no compatible slave/device_id argument", addr)
-        return None
+        if result is None:
+            log.warning("read addr=%d returned None", addr)
+            return None
+        if result.isError():
+            log.warning("read addr=%d error: %s", addr, result)
+            return None
+        regs = getattr(result, "registers", None)
+        if not regs:            # empty -> treat as no valid data
+            log.warning("read addr=%d returned empty registers", addr)
+            return None
+        return list(regs)
 
     # ---- decoding --------------------------------------------------------
     @staticmethod
