@@ -1,0 +1,170 @@
+"""
+Robust Modbus RTU reader for the Socomec Diris (Issue 1 + Issue 2).
+
+Direct bus access: no /run/diris file spool, no modbus_read binary,
+no /var/run/modbus.lck handoff. A single ModbusSerialClient is kept
+open and every access is serialised through one process-wide lock,
+which is exactly the safety the old file-lock gave but in-process.
+
+Reliability (Issue 2):
+  * any read error / empty registers / isError  -> returns None (discarded)
+  * transient failures retried with backoff + jitter
+  * serial link auto-reopened on I/O error
+  * read_all() never raises: bad values are simply omitted from the dict
+"""
+
+import time
+import random
+import threading
+
+from pymodbus.client import ModbusSerialClient
+from pymodbus.exceptions import ModbusException
+
+from .registers import REGISTERS, ENDPOINTS
+
+# Legacy parity: modbus_read.c / v1/power.py used `raw - 65535` for signed
+# values. Proper two's complement is 65536. We keep the legacy bias so the
+# numbers match your existing API, and expose the constant if you prefer
+# to correct it on real hardware.
+TWOS_COMPLEMENT_BIAS = 65535
+
+# Defaults taken verbatim from modbus_read.c:
+#   modbus_new_rtu("/dev/ttyUSB1", 9600, 'O', 8, 1); modbus_set_slave(...,5)
+DEFAULTS = dict(
+    port="/dev/ttyUSB1",   # NOTE: README says ttyUSB0, the binary used ttyUSB1
+    baudrate=9600,
+    parity="O",            # Odd
+    bytesize=8,
+    stopbits=1,
+    slave=5,
+    timeout=0.5,           # 500 ms response timeout (as in modbus_read.c)
+)
+
+
+class DirisReader:
+    def __init__(self, **kwargs):
+        self.cfg = dict(DEFAULTS, **kwargs)
+        self._lock = threading.Lock()
+        self._client = None
+        self._connected = False
+
+    # ---- connection management -------------------------------------------
+    def _new_client(self):
+        return ModbusSerialClient(
+            port=self.cfg["port"],
+            baudrate=self.cfg["baudrate"],
+            parity=self.cfg["parity"],
+            bytesize=self.cfg["bytesize"],
+            stopbits=self.cfg["stopbits"],
+            timeout=self.cfg["timeout"],
+        )
+
+    def _ensure_connected(self):
+        if self._client is None:
+            self._client = self._new_client()
+        if not self._connected:
+            self._connected = self._client.connect()
+        return self._connected
+
+    def _reopen(self):
+        try:
+            if self._client is not None:
+                self._client.close()
+        except Exception:
+            pass
+        self._client = None
+        self._connected = False
+        return self._ensure_connected()
+
+    # ---- low level read --------------------------------------------------
+    def _read_words(self, addr, count):
+        """Read `count` holding registers at `addr`. Returns list[int] or None."""
+        # pymodbus v3.6+ renamed the unit argument `slave` -> `device_id`.
+        # Try both spellings so one file works across versions.
+        for kwname in ("device_id", "slave"):
+            try:
+                result = self._client.read_holding_registers(
+                    addr, count, **{kwname: self.cfg["slave"]}
+                )
+            except TypeError:
+                continue  # wrong kwarg name for this pymodbus version
+            except (ModbusException, OSError):
+                self._reopen()
+                return None
+
+            if result is None or result.isError():
+                return None
+            regs = getattr(result, "registers", None)
+            if not regs:            # empty -> treat as no valid data
+                return None
+            return list(regs)
+        return None
+
+    # ---- decoding --------------------------------------------------------
+    @staticmethod
+    def _decode(reg, raw):
+        if raw is None or raw == "":   # Issue 2: empty value -> discard
+            return None
+        value = float(raw) * reg.scale
+        if reg.signed and value > 32768:
+            value -= TWOS_COMPLEMENT_BIAS
+        return value
+
+    # ---- public API ------------------------------------------------------
+    def read_raw(self, key):
+        """Raw int word for a register key, or None on any failure."""
+        reg = REGISTERS[key]
+        with self._lock:
+            if not self._ensure_connected():
+                return None
+            words = self._read_words(reg.address, 2)
+        if words is None:
+            return None
+        # modbus_read.c prints tab_reg[1] -> the proven value is the low word.
+        return words[1]
+
+    def read(self, key, retries=3, backoff=0.4):
+        """Return a validated engineering value, or None. Never raises."""
+        reg = REGISTERS[key]
+        delay = backoff
+        for attempt in range(retries):
+            raw = self.read_raw(key)
+            if raw is not None:
+                return self._decode(reg, raw)
+            if attempt < retries - 1:
+                time.sleep(delay + random.uniform(0, delay))
+                delay *= 2
+        return None   # exhausted retries -> discard
+
+    def read_endpoint(self, endpoint, **kwargs):
+        key = ENDPOINTS[endpoint]
+        return self.read(key, **kwargs)
+
+    def read_all(self):
+        """One pass over every register. Bad/empty values are omitted."""
+        out = {}
+        for key in REGISTERS:
+            try:
+                v = self.read(key)
+            except Exception:          # last-resort guard
+                v = None
+            if v is not None:
+                out[key] = v
+        return out
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._client is not None:
+                    self._client.close()
+            finally:
+                self._client = None
+                self._connected = False
+
+    def __enter__(self):
+        self._ensure_connected()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
