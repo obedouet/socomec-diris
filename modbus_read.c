@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdint.h>
 
 #ifndef MODBUS_RTU_RTS_NONE
 #define MODBUS_RTU_RTS_NONE   0
@@ -23,10 +24,15 @@
 #define MODBUS_RTU_RTS_DOWN   2
 #endif
 
+static void usage(const char *program)
+{
+	fprintf(stderr, "Usage: %s [-d device] [-t timeout_ms] [register]\n", program);
+}
+
 int main(int argc, char *argv[])
 {
 	modbus_t *diris;
-	int code;
+	int code = 0;
 	char errmsg[255];
 	FILE *f_lock;
 	char *readin;
@@ -34,17 +40,58 @@ int main(int argc, char *argv[])
 	int diris_reg;
 
 	uint16_t tab_reg[64];
-	int i, fd;
+	int i;
 	int debug=0;
 
-	struct timeval old_response_timeout;
-    struct timeval response_timeout;
+	uint32_t old_response_timeout_sec;
+	uint32_t old_response_timeout_usec;
+	const char *serial_port = "/dev/ttyUSB1";
+	uint32_t response_timeout_ms = 500;
+	char *register_arg = NULL;
+	int opt;
 
-	/*if (argc==1)
+	while ((opt = getopt(argc, argv, "d:t:h")) != -1)
 	{
-		fprintf(stderr,"Usage: %s <reg>\n", argv[0]);
-		exit(1);
-	}*/
+		switch (opt)
+		{
+			case 'd':
+				serial_port = optarg;
+				break;
+			case 't':
+			{
+				char *end;
+				unsigned long value;
+
+				errno = 0;
+				value = strtoul(optarg, &end, 10);
+				if (errno != 0 || end == optarg || *end != '\0' ||
+					value == 0 || value > UINT32_MAX || optarg[0] == '-')
+				{
+					fprintf(stderr, "ERROR: Invalid timeout: %s\n", optarg);
+					usage(argv[0]);
+					return 1;
+				}
+				response_timeout_ms = (uint32_t)value;
+				break;
+			}
+			case 'h':
+				usage(argv[0]);
+				return 0;
+			default:
+				usage(argv[0]);
+				return 1;
+		}
+	}
+
+	if (optind < argc)
+	{
+		if (argc - optind != 1)
+		{
+			usage(argv[0]);
+			return 1;
+		}
+		register_arg = argv[optind];
+	}
 
 	if (getenv("DEBUG")!=NULL)
 	{
@@ -56,7 +103,7 @@ int main(int argc, char *argv[])
 	srandom(time(NULL));
 	i=0;
 	f_lock=fopen("/var/run/modbus.lck","r");
-	while (i < 4 && f_lock>0)
+	while (i < 4 && f_lock != NULL)
 	{
 		/* Loop until lock is free */
 		fclose(f_lock);
@@ -74,17 +121,22 @@ int main(int argc, char *argv[])
 	}
 
 	/* Lock is available */
-	if (f_lock<0)
+	if (f_lock == NULL)
 	{
 		if (debug) fprintf(stderr, "DEBUG: creating lock\n");
 		f_lock=fopen("/var/run/modbus.lck","a");
+		if (f_lock == NULL)
+		{
+			fprintf(stderr, "ERROR: Unable to create lock: %s\n", strerror(errno));
+			exit(1);
+		}
 		fputs("modbus",f_lock);
 		fclose(f_lock);
 	}
 
 	/* Open Serial Device */
 	if (debug) fprintf(stderr, "DEBUG: open serial dev\n");
-	diris=modbus_new_rtu("/dev/ttyUSB1", 9600, 'O', 8, 1);
+	diris=modbus_new_rtu(serial_port, 9600, 'O', 8, 1);
 	if (diris == NULL) {
 	    fprintf(stderr, "ERROR: Unable to create the libmodbus context\n");
 	    unlink("/var/run/modbus.lck");
@@ -92,13 +144,19 @@ int main(int argc, char *argv[])
 	}
 
 	/* Save original timeout */
-    modbus_get_response_timeout(diris, &old_response_timeout);
+    modbus_get_response_timeout(diris, &old_response_timeout_sec, &old_response_timeout_usec);
 
 	/* Set Timeout */
 	if (debug) fprintf(stderr, "DEBUG: set timeout\n");
-	response_timeout.tv_sec = 0;   //set some default timeouts in secs
-	response_timeout.tv_usec = 500000;  //set some default timeouts in usec
-	modbus_set_response_timeout(diris, &response_timeout);
+	if (modbus_set_response_timeout(diris, response_timeout_ms / 1000,
+		(response_timeout_ms % 1000) * 1000) == -1 ||
+		modbus_set_byte_timeout(diris, 0, 0) == -1)
+	{
+		fprintf(stderr, "ERROR: Unable to set timeout: %s\n", modbus_strerror(errno));
+		modbus_free(diris);
+		unlink("/var/run/modbus.lck");
+		exit(1);
+	}
 
 	/* Informational purpose */
 	if (debug)
@@ -143,15 +201,12 @@ int main(int argc, char *argv[])
 	}
 	if (debug) {fprintf(stderr, "DEBUG: Connection OK\n");}
 
-	/* Set RTS/CTS */
-	fd = modbus_get_socket(diris);
-
-	if (argc==2)
+	if (register_arg != NULL)
 	{
 		/* Do the read */
-		if (debug) { fprintf(stderr,"DEBUG: Reading %s\n", argv[1]); }
+		if (debug) { fprintf(stderr,"DEBUG: Reading %s\n", register_arg); }
 		/* int modbus_read_registers(modbus_t *ctx, int addr, int nb, uint16_t *dest); */
-		code = modbus_read_registers(diris, atoi(argv[1]), 2, tab_reg);
+		code = modbus_read_registers(diris, atoi(register_arg), 2, tab_reg);
 		if (code < 0) {
 			fprintf(stderr, "ERROR: %s\n", modbus_strerror(errno));
 			modbus_close(diris);
