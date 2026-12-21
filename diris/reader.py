@@ -15,6 +15,7 @@ Reliability (Issue 2):
 
 import os
 import glob
+import logging
 import time
 import random
 import threading
@@ -23,6 +24,8 @@ from pymodbus.client import ModbusSerialClient
 from pymodbus.exceptions import ModbusException
 
 from .registers import REGISTERS, ENDPOINTS
+
+log = logging.getLogger("diris")
 
 # Legacy parity: modbus_read.c / v1/power.py used `raw - 65535` for signed
 # values. Proper two's complement is 65536. We keep the legacy bias so the
@@ -89,7 +92,13 @@ class DirisReader:
         if self._client is None:
             self._client = self._new_client()
         if not self._connected:
-            self._connected = self._client.connect()
+            try:
+                self._connected = self._client.connect()
+            except Exception as e:
+                log.error("connect to %s failed: %s", self.cfg["port"], e)
+                raise
+            if not self._connected:
+                log.error("connect to %s returned False", self.cfg["port"])
         return self._connected
 
     def _reopen(self):
@@ -112,18 +121,27 @@ class DirisReader:
                 result = self._client.read_holding_registers(
                     addr, count, **{kwname: self.cfg["slave"]}
                 )
-            except TypeError:
+            except TypeError as e:
+                log.debug("read_holding_registers rejected kwarg %s: %s", kwname, e)
                 continue  # wrong kwarg name for this pymodbus version
-            except (ModbusException, OSError):
+            except (ModbusException, OSError) as e:
+                log.warning("read addr=%d failed on %s: %s (reopening)",
+                            addr, self.cfg["port"], e)
                 self._reopen()
                 return None
 
-            if result is None or result.isError():
+            if result is None:
+                log.warning("read addr=%d returned None", addr)
+                return None
+            if result.isError():
+                log.warning("read addr=%d error: %s", addr, result)
                 return None
             regs = getattr(result, "registers", None)
             if not regs:            # empty -> treat as no valid data
+                log.warning("read addr=%d returned empty registers", addr)
                 return None
             return list(regs)
+        log.error("read addr=%d: no compatible slave/device_id argument", addr)
         return None
 
     # ---- decoding --------------------------------------------------------
@@ -142,6 +160,8 @@ class DirisReader:
         reg = REGISTERS[key]
         with self._lock:
             if not self._ensure_connected():
+                log.error("not connected to %s while reading %s (addr=%d)",
+                          self.cfg["port"], key, reg.address)
                 return None
             words = self._read_words(reg.address, 2)
         if words is None:
@@ -157,9 +177,13 @@ class DirisReader:
             raw = self.read_raw(key)
             if raw is not None:
                 return self._decode(reg, raw)
+            log.info("attempt %d/%d failed for %s (addr=%d)",
+                     attempt + 1, retries, key, reg.address)
             if attempt < retries - 1:
                 time.sleep(delay + random.uniform(0, delay))
                 delay *= 2
+        log.warning("no value for %s (addr=%d) after %d attempts on %s",
+                    key, reg.address, retries, self.cfg["port"])
         return None   # exhausted retries -> discard
 
     def read_endpoint(self, endpoint, **kwargs):
@@ -173,10 +197,26 @@ class DirisReader:
             try:
                 v = self.read(key)
             except Exception:          # last-resort guard
+                log.exception("read_all failed for %s", key)
                 v = None
             if v is not None:
                 out[key] = v
         return out
+
+    def status(self):
+        """Device/config snapshot for diagnostics (does not open the port)."""
+        return {
+            "device": self.cfg["port"],
+            "exists": os.path.exists(self.cfg["port"]),
+            "readable": os.access(self.cfg["port"], os.R_OK),
+            "baudrate": self.cfg["baudrate"],
+            "parity": self.cfg["parity"],
+            "bytesize": self.cfg["bytesize"],
+            "stopbits": self.cfg["stopbits"],
+            "slave": self.cfg["slave"],
+            "timeout": self.cfg["timeout"],
+            "connected": self._connected,
+        }
 
     def close(self):
         with self._lock:
