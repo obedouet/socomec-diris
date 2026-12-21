@@ -26,7 +26,7 @@
 int main(int argc, char *argv[])
 {
 	modbus_t *diris;
-	int code;
+	int code = 0;
 	char errmsg[255];
 	FILE *f_lock;
 	char *readin;
@@ -34,11 +34,11 @@ int main(int argc, char *argv[])
 	int diris_reg;
 
 	uint16_t tab_reg[64];
-	int i, fd;
+	int i;
 	int debug=0;
 
-	struct timeval old_response_timeout;
-    struct timeval response_timeout;
+	uint32_t old_response_timeout_sec;
+	uint32_t old_response_timeout_usec;
 
 	/*if (argc==1)
 	{
@@ -56,7 +56,7 @@ int main(int argc, char *argv[])
 	srandom(time(NULL));
 	i=0;
 	f_lock=fopen("/var/run/modbus.lck","r");
-	while (i < 4 && f_lock>0)
+	while (i < 4 && f_lock != NULL)
 	{
 		/* Loop until lock is free */
 		fclose(f_lock);
@@ -74,7 +74,7 @@ int main(int argc, char *argv[])
 	}
 
 	/* Lock is available */
-	if (f_lock<0)
+	if (f_lock == NULL)
 	{
 		if (debug) fprintf(stderr, "DEBUG: creating lock\n");
 		f_lock=fopen("/var/run/modbus.lck","a");
@@ -92,13 +92,11 @@ int main(int argc, char *argv[])
 	}
 
 	/* Save original timeout */
-    modbus_get_response_timeout(diris, &old_response_timeout);
+    modbus_get_response_timeout(diris, &old_response_timeout_sec, &old_response_timeout_usec);
 
 	/* Set Timeout */
 	if (debug) fprintf(stderr, "DEBUG: set timeout\n");
-	response_timeout.tv_sec = 0;   //set some default timeouts in secs
-	response_timeout.tv_usec = 500000;  //set some default timeouts in usec
-	modbus_set_response_timeout(diris, &response_timeout);
+	modbus_set_response_timeout(diris, 0, 500000);
 
 	/* Informational purpose */
 	if (debug)
@@ -142,9 +140,6 @@ int main(int argc, char *argv[])
 	    return -1;
 	}
 	if (debug) {fprintf(stderr, "DEBUG: Connection OK\n");}
-
-	/* Set RTS/CTS */
-	fd = modbus_get_socket(diris);
 
 	if (argc==2)
 	{
