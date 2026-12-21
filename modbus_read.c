@@ -78,6 +78,11 @@ int main(int argc, char *argv[])
 	{
 		if (debug) fprintf(stderr, "DEBUG: creating lock\n");
 		f_lock=fopen("/var/run/modbus.lck","a");
+		if (f_lock == NULL)
+		{
+			fprintf(stderr, "ERROR: Unable to create lock: %s\n", strerror(errno));
+			exit(1);
+		}
 		fputs("modbus",f_lock);
 		fclose(f_lock);
 	}
